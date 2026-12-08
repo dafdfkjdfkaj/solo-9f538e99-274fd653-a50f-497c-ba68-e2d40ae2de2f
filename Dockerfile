@@ -34,7 +34,8 @@ ENV PORT=8080 \
 
 RUN useradd --system --uid 10001 --home /srv/app app \
  && mkdir -p /data \
- && chown -R app:app /data /srv/sample /srv/app
+ && chown -R app:app /data /srv/sample /srv/app \
+ && chmod -R a-w /srv/sample/v2   # 验证目录只读：plan 只在隔离工作区写，原目录必须原样保留
 USER app
 
 EXPOSE 8080

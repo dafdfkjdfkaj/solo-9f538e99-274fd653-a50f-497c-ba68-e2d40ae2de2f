@@ -42,6 +42,14 @@
   .badge.good { background: #dafbe1; color: var(--ok); }
   .badge.warn { background: #fff8c5; color: var(--warn); }
   .badge.bad { background: #ffebe9; color: var(--bad); }
+  .badge.info { background: #ddf4ff; color: #0550ae; }
+  .badge.stale { background: #f6f8fa; color: var(--muted); border: 1px solid var(--bd); }
+  .plan-card { border: 1px solid var(--bd); border-radius: 8px; padding: 10px 14px; margin-top: 12px; }
+  .plan-card.stale { opacity: .72; background: #f6f8fa; }
+  .stale-banner { background: #fff8c5; color: var(--warn); border-radius: 6px;
+                  padding: 6px 10px; font-size: 12px; margin: 6px 0; }
+  .state-tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+               font-size: 12px; background: #eef1f4; border-radius: 10px; padding: 2px 10px; }
   pre { background: #0d1117; color: #c9d1d9; border-radius: 6px; padding: 12px;
         overflow: auto; font-size: 12px; max-height: 420px; white-space: pre-wrap; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
@@ -87,8 +95,9 @@
     <h2>3. 验证：对重构后配置运行 terraform plan</h2>
     <div class="row">
       <button class="btn primary" id="plan-btn">运行 terraform plan（v2 配置）</button>
+      <span class="muted" id="plan-spinner" style="display:none">terraform 正在隔离工作区运行…</span>
     </div>
-    <p class="muted">验证配置目录：<code id="plan-dir"></code>。当前状态会写入该目录的 terraform.tfstate（原文件备份为 .bak），随后执行 plan -detailed-exitcode。</p>
+    <p class="muted">验证配置目录：<code id="plan-dir"></code>。每次验证都把该目录（含本地子模块）复制到临时隔离工作区运行，<b>不会向原目录写入</b>：原有的 <code>terraform.tfstate</code> 与备份在成功、失败或超时后都原样保留，目录只读也能跑；改了子模块后再次验证即使用新配置。</p>
     <div id="plan-result"></div>
   </section>
 </main>
@@ -98,6 +107,8 @@ window.APP = {{ app_config | tojson }};
 
 const $ = (id) => document.getElementById(id);
 let previewToken = null;
+let currentDigest = null;   // 页面当前状态的摘要；plan 记录据此判断是否过期
+let planPollTimer = null;
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -123,6 +134,8 @@ function invalidatePreview() {
 async function refreshState() {
   const r = await api("/api/state");
   renderState(r.data);
+  currentDigest = (r.data && r.data.loaded) ? r.data.digest : null;
+  await refreshPlanRuns();
 }
 function renderState(s) {
   const box = $("state-summary");
@@ -307,30 +320,100 @@ $("apply-btn").addEventListener("click", async () => {
   await refreshState();
 });
 
-$("plan-btn").addEventListener("click", async () => {
-  showMsg("正在运行 terraform plan…", "info");
-  const r = await api("/api/plan", { method: "POST" });
+function fmtTime(ts) {
+  if (!ts) return "-";
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function planBadge(run) {
+  switch (run.verdict) {
+    case "no_changes":
+      return { text: "✅ 无变更（exit=0）：迁移后无重建", cls: "good" };
+    case "changes":
+      return {
+        text: "⚠️ 仍有变更（exit=2）" + (run.forces_replacement ? "，含 forces replacement" : ""),
+        cls: "warn",
+      };
+    case "timeout":
+      return { text: "⏱ 超时（已终止）", cls: "bad" };
+    case "error":
+      return { text: "❌ 执行失败（exit=" + run.exit_code + "）", cls: "bad" };
+    default:
+      return { text: "⏳ 运行中…", cls: "info" };
+  }
+}
+
+function renderPlanRuns(payload) {
   const box = $("plan-result");
-  if (!r.ok) {
-    box.innerHTML = "<p><span class='badge bad'>执行失败</span> "
-      + esc((r.data && r.data.error) || r.status) + "</p><pre>"
-      + esc(fmtLogs(r.data && r.data.details)) + "</pre>";
-    showMsg("plan 执行失败。", "error");
+  const runs = (payload && payload.runs) || [];
+  if (!runs.length) {
+    box.innerHTML = "<p class='muted'>还没有验证记录。</p>";
     return;
   }
-  const d = r.data;
-  let badge, cls;
-  if (d.verdict === "no_changes") {
-    badge = "✅ 无变更（exit=0）：迁移后无重建"; cls = "good";
-  } else if (d.verdict === "changes") {
-    badge = "⚠️ 仍有变更（exit=2）" + (d.forces_replacement ? "，含 forces replacement" : "");
-    cls = "warn";
-  } else {
-    badge = "❌ plan 出错（exit=" + d.exit_code + "）"; cls = "bad";
+  box.innerHTML = runs.map((run) => {
+    const badge = planBadge(run);
+    const identity = "serial " + esc(run.state_serial)
+      + " · lineage " + esc(run.state_lineage || "-")
+      + " · digest " + esc(String(run.state_digest).slice(0, 12)) + "…";
+    const staleBanner = run.stale
+      ? "<div class='stale-banner'>已过期：页面当前状态与本次 plan 使用的不是同一份（digest 不同；serial 相同也会判定过期），结论仅作历史参考。</div>"
+      : "";
+    return "<div class='plan-card" + (run.stale ? " stale" : "") + "'>"
+      + "<p><span class='badge " + badge.cls + "'>" + esc(badge.text) + "</span>"
+      + (run.stale ? " <span class='badge stale'>过期结果</span>" : "") + "</p>"
+      + "<p class='muted'>" + esc(fmtTime(run.started_at)) + " 发起"
+      + (run.finished_at ? " · 耗时 " + (run.finished_at - run.started_at).toFixed(1) + "s" : "")
+      + "</p>"
+      + "<p>本次 plan 使用的状态：<span class='state-tag'>" + identity + "</span></p>"
+      + staleBanner
+      + "<pre>" + esc(fmtLogs(run.logs)) + "</pre>"
+      + "</div>";
+  }).join("");
+}
+
+async function refreshPlanRuns() {
+  const r = await api("/api/plan/runs");
+  if (!r.ok) return;
+  renderPlanRuns(r.data);
+  const anyRunning = (r.data.runs || []).some((x) => x.verdict === null);
+  if (anyRunning && !planPollTimer) {
+    planPollTimer = setInterval(async () => {
+      try {
+        const p = await api("/api/plan/runs");
+        if (!p.ok) return;
+        renderPlanRuns(p.data);
+        if (!(p.data.runs || []).some((x) => x.verdict === null)) {
+          clearInterval(planPollTimer);
+          planPollTimer = null;
+        }
+      } catch (e) {
+        /* 轮询失败不影响页面，下个周期重试 */
+      }
+    }, 1500);
   }
-  box.innerHTML = "<p><span class='badge " + cls + "'>" + esc(badge) + "</span></p><pre>"
-    + esc(fmtLogs(d.logs)) + "</pre>";
-  showMsg("plan 完成。", "ok");
+}
+
+$("plan-btn").addEventListener("click", async () => {
+  const btn = $("plan-btn");
+  btn.disabled = true;
+  $("plan-spinner").style.display = "inline";
+  showMsg("正在隔离工作区运行 terraform plan…", "info");
+  try {
+    const r = await api("/api/plan", { method: "POST" });
+    if (!r.ok) {
+      showMsg("plan 未能启动：" + ((r.data && r.data.error) || r.status), "error");
+    } else if (r.data.verdict === "timeout") {
+      showMsg("plan 超时已终止；原验证目录内容原样保留。", "error");
+    } else if (r.data.verdict === "error") {
+      showMsg("plan 执行失败；原验证目录内容原样保留。", "error");
+    } else {
+      showMsg("plan 完成。", "ok");
+    }
+    await refreshPlanRuns();
+  } finally {
+    btn.disabled = false;
+    $("plan-spinner").style.display = "none";
+  }
 });
 
 $("seed-dir").textContent = window.APP.seed_dir;
