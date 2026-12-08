@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terraform 状态地址迁移工具</title>
+<style>
+  :root { --bd:#d0d7de; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --muted:#57606a; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f6f8fa; color: #1f2328; }
+  header { background: #24292f; color: #fff; padding: 14px 24px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #b6bec7; }
+  main { max-width: 1080px; margin: 0 auto; padding: 16px 24px 48px; }
+  section { background: #fff; border: 1px solid var(--bd); border-radius: 8px;
+            padding: 16px 20px; margin-top: 16px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  h3 { font-size: 13px; margin: 14px 0 6px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .msg { display: none; padding: 8px 12px; border-radius: 6px; margin: 0 0 12px; font-size: 13px; }
+  .msg.info { background: #ddf4ff; color: #0550ae; }
+  .msg.ok { background: #dafbe1; color: var(--ok); }
+  .msg.error { background: #ffebe9; color: var(--bad); }
+  .btn { display: inline-block; border: 1px solid var(--bd); background: #f6f8fa; border-radius: 6px;
+         padding: 6px 12px; font-size: 13px; cursor: pointer; text-decoration: none; color: inherit; }
+  .btn:hover { background: #eef1f4; }
+  .btn.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .btn.primary:hover { background: #1a5cd0; }
+  .btn.small { padding: 2px 8px; font-size: 12px; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 13px; }
+  th, td { border: 1px solid var(--bd); padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; font-weight: 600; }
+  .addr, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .addr { font-size: 12px; }
+  .kv { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .kv span { background: #eef1f4; border-radius: 10px; padding: 2px 10px; font-size: 12px; }
+  .addr-input { width: 100%; font-family: ui-monospace, Menlo, Consolas, monospace;
+                font-size: 12px; padding: 5px 8px; border: 1px solid var(--bd); border-radius: 6px; }
+  .badge { display: inline-block; border-radius: 6px; padding: 4px 10px; font-size: 13px; font-weight: 600; }
+  .badge.good { background: #dafbe1; color: var(--ok); }
+  .badge.warn { background: #fff8c5; color: var(--warn); }
+  .badge.bad { background: #ffebe9; color: var(--bad); }
+  pre { background: #0d1117; color: #c9d1d9; border-radius: 6px; padding: 12px;
+        overflow: auto; font-size: 12px; max-height: 420px; white-space: pre-wrap; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Terraform 状态地址迁移工具</h1>
+  <p>模块重构后把既有资源绑定到新地址：载入 v4 状态 → 提交地址改动 → 预览 → 应用 → 跑 plan 验证无重建</p>
+</header>
+<main>
+  <div id="msg" class="msg"></div>
+
+  <section>
+    <h2>1. 状态来源</h2>
+    <div class="row">
+      <input type="file" id="upload-input" accept=".json,.tfstate,application/json">
+      <button class="btn" id="seed-btn">生成样例 v1 初始状态（terraform apply）</button>
+      <a class="btn" id="download-btn" href="/api/state/download">下载当前状态</a>
+    </div>
+    <p class="muted">样例 v1 配置目录：<code id="seed-dir"></code>。上传或生成的状态只保存在本服务内，可随时下载。</p>
+    <pre id="seed-logs" style="display:none"></pre>
+    <div id="state-summary"></div>
+  </section>
+
+  <section>
+    <h2>2. 地址迁移（同类型 · 无实例下标 · 仅受管资源；支持互换与同批复用）</h2>
+    <table>
+      <thead><tr><th style="width:44%">源地址</th><th style="width:44%">目标地址</th><th></th></tr></thead>
+      <tbody id="moves-body"></tbody>
+    </table>
+    <div class="row">
+      <button class="btn small" id="add-row-btn">+ 添加一条</button>
+      <button class="btn small" id="fill-sample-btn">填入样例迁移</button>
+      <button class="btn" id="preview-btn">预览</button>
+      <button class="btn primary" id="apply-btn" disabled>应用迁移</button>
+    </div>
+    <p class="muted">必须先预览再应用；预览之后若源状态被更换，应用会整批拒绝，当前状态不受影响。</p>
+    <div id="preview-result"></div>
+  </section>
+
+  <section>
+    <h2>3. 验证：对重构后配置运行 terraform plan</h2>
+    <div class="row">
+      <button class="btn primary" id="plan-btn">运行 terraform plan（v2 配置）</button>
+    </div>
+    <p class="muted">验证配置目录：<code id="plan-dir"></code>。当前状态会写入该目录的 terraform.tfstate（原文件备份为 .bak），随后执行 plan -detailed-exitcode。</p>
+    <div id="plan-result"></div>
+  </section>
+</main>
+
+<script>
+window.APP = {{ app_config | tojson }};
+
+const $ = (id) => document.getElementById(id);
+let previewToken = null;
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+}
+async function api(path, options) {
+  const res = await fetch(path, options);
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* 非 JSON 响应 */ }
+  return { ok: res.ok, status: res.status, data };
+}
+function showMsg(text, kind) {
+  const el = $("msg");
+  el.textContent = text || "";
+  el.className = "msg " + (kind || "info");
+  el.style.display = text ? "block" : "none";
+}
+function fmtLogs(logs) { return (logs || []).join("\n\n"); }
+function invalidatePreview() {
+  previewToken = null;
+  $("apply-btn").disabled = true;
+}
+
+async function refreshState() {
+  const r = await api("/api/state");
+  renderState(r.data);
+}
+function renderState(s) {
+  const box = $("state-summary");
+  if (!s || !s.loaded) {
+    box.innerHTML = "<p class='muted'>尚未载入状态。请上传 terraform.tfstate，或点击「生成样例 v1 初始状态」。</p>";
+    return;
+  }
+  let html = "";
+  html += "<div class='kv'>"
+    + "<span>state v" + esc(s.version) + "</span>"
+    + "<span>terraform " + esc(s.terraform_version || "?") + "</span>"
+    + "<span>serial " + esc(s.serial) + "</span>"
+    + "<span>lineage " + esc(s.lineage || "-") + "</span>"
+    + "<span>digest " + esc(String(s.digest).slice(0, 12)) + "…</span>"
+    + "</div>";
+  html += "<table><thead><tr><th>地址</th><th>模式</th><th>类型</th><th>实例数</th><th>资源 ID</th><th>依赖</th></tr></thead><tbody>";
+  for (const r of s.resources) {
+    html += "<tr><td class='addr'>" + esc(r.address) + "</td><td>" + esc(r.mode) + "</td><td>"
+      + esc(r.type) + "</td><td>" + esc(r.instances) + "</td><td class='addr'>"
+      + esc((r.ids || []).join(", ")) + "</td><td class='addr'>"
+      + (r.dependencies || []).map(esc).join("<br>") + "</td></tr>";
+  }
+  html += "</tbody></table>";
+  if (s.outputs && s.outputs.length) {
+    html += "<h3>输出（迁移前后保持一致）</h3><table><thead><tr><th>名称</th><th>值</th></tr></thead><tbody>";
+    for (const o of s.outputs) {
+      html += "<tr><td class='addr'>" + esc(o.name) + "</td><td class='addr'>"
+        + esc(JSON.stringify(o.value)) + "</td></tr>";
+    }
+    html += "</tbody></table>";
+  }
+  box.innerHTML = html;
+}
+
+$("upload-input").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  try {
+    const state = JSON.parse(await file.text());
+    const r = await api("/api/state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state),
+    });
+    if (!r.ok) {
+      showMsg("载入失败：" + ((r.data && r.data.error) || r.status), "error");
+      return;
+    }
+    invalidatePreview();
+    showMsg("状态已载入。", "ok");
+    await refreshState();
+  } catch (e) {
+    showMsg("解析状态文件失败：" + e, "error");
+  }
+});
+
+$("seed-btn").addEventListener("click", async () => {
+  showMsg("正在运行 terraform init / apply 生成样例 v1 状态…", "info");
+  const r = await api("/api/state/seed", { method: "POST" });
+  const logs = $("seed-logs");
+  if (!r.ok) {
+    logs.style.display = "block";
+    logs.textContent = fmtLogs(r.data && r.data.details);
+    showMsg("生成失败：" + ((r.data && r.data.error) || r.status), "error");
+    return;
+  }
+  logs.style.display = "block";
+  logs.textContent = fmtLogs(r.data.logs);
+  invalidatePreview();
+  showMsg("样例 v1 状态已生成并载入。", "ok");
+  await refreshState();
+});
+
+function addMoveRow(from, to) {
+  const tr = document.createElement("tr");
+  const tdFrom = document.createElement("td");
+  const tdTo = document.createElement("td");
+  const tdOp = document.createElement("td");
+  const inFrom = document.createElement("input");
+  inFrom.className = "addr-input";
+  inFrom.placeholder = "terraform_data.web";
+  inFrom.value = from || "";
+  const inTo = document.createElement("input");
+  inTo.className = "addr-input";
+  inTo.placeholder = "module.platform.terraform_data.web";
+  inTo.value = to || "";
+  const del = document.createElement("button");
+  del.textContent = "删除";
+  del.className = "btn small";
+  del.onclick = () => { tr.remove(); invalidatePreview(); };
+  inFrom.oninput = inTo.oninput = invalidatePreview;
+  tdFrom.appendChild(inFrom);
+  tdTo.appendChild(inTo);
+  tdOp.appendChild(del);
+  tr.appendChild(tdFrom);
+  tr.appendChild(tdTo);
+  tr.appendChild(tdOp);
+  $("moves-body").appendChild(tr);
+}
+function collectMoves() {
+  const moves = [];
+  for (const tr of document.querySelectorAll("#moves-body tr")) {
+    const inputs = tr.querySelectorAll("input");
+    const from = inputs[0].value.trim();
+    const to = inputs[1].value.trim();
+    if (from || to) moves.push({ from, to });
+  }
+  return moves;
+}
+
+$("add-row-btn").addEventListener("click", () => addMoveRow());
+$("fill-sample-btn").addEventListener("click", () => {
+  $("moves-body").innerHTML = "";
+  for (const mv of window.APP.sample_moves) addMoveRow(mv.from, mv.to);
+  invalidatePreview();
+});
+
+$("preview-btn").addEventListener("click", async () => {
+  const moves = collectMoves();
+  if (!moves.length) { showMsg("请先填写至少一条地址迁移。", "error"); return; }
+  const r = await api("/api/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ moves }),
+  });
+  const box = $("preview-result");
+  if (!r.ok) {
+    invalidatePreview();
+    const details = (r.data && r.data.details)
+      ? "<ul>" + r.data.details.map((d) => "<li>" + esc(d) + "</li>").join("") + "</ul>" : "";
+    box.innerHTML = "<p><span class='badge bad'>整批拒绝</span></p><p>"
+      + esc((r.data && r.data.error) || "校验失败") + "</p>" + details;
+    return;
+  }
+  previewToken = r.data.token;
+  $("apply-btn").disabled = false;
+  renderPreview(r.data.plan);
+});
+function renderPreview(plan) {
+  let html = "<p><span class='badge good'>预览通过，可应用</span></p>";
+  html += "<table><thead><tr><th>源地址</th><th>目标地址</th><th>类型</th><th>实例数</th><th>目标现状</th></tr></thead><tbody>";
+  for (const m of plan.moves) {
+    html += "<tr><td class='addr'>" + esc(m.from) + "</td><td class='addr'>" + esc(m.to)
+      + "</td><td>" + esc(m.type) + "</td><td>" + esc(m.instances) + "</td><td>"
+      + esc(m.target_status) + "</td></tr>";
+  }
+  html += "</tbody></table>";
+  if (plan.dependency_rewrites && plan.dependency_rewrites.length) {
+    html += "<h3>依赖地址改写（" + plan.dependency_rewrites.length + " 处）</h3><ul>";
+    for (const d of plan.dependency_rewrites) {
+      html += "<li class='addr'>" + esc(d.resource) + " 的依赖：" + esc(d.from) + " → " + esc(d.to) + "</li>";
+    }
+    html += "</ul>";
+  }
+  html += "<p class='muted'>应用后资源 ID 与输出保持不变，serial 自增。预览令牌 "
+    + esc((previewToken || "").slice(0, 8)) + "… 有效期内可应用。</p>";
+  $("preview-result").innerHTML = html;
+}
+
+$("apply-btn").addEventListener("click", async () => {
+  if (!previewToken) { showMsg("请先预览。", "error"); return; }
+  const r = await api("/api/apply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: previewToken }),
+  });
+  const box = $("preview-result");
+  if (!r.ok) {
+    const details = (r.data && r.data.details)
+      ? "<ul>" + r.data.details.map((d) => "<li>" + esc(d) + "</li>").join("") + "</ul>" : "";
+    box.innerHTML = "<p><span class='badge bad'>整批拒绝</span></p><p>"
+      + esc((r.data && r.data.error) || "应用失败") + "</p>" + details
+      + "<p class='muted'>当前状态未改动，可照常下载。</p>";
+    invalidatePreview();
+    return;
+  }
+  const st = r.data.stats;
+  showMsg("迁移完成：移动 " + st.moved + " 个资源，改写依赖 " + st.dependency_rewrites
+    + " 处，serial=" + st.serial + "。建议运行 terraform plan 验证。", "ok");
+  invalidatePreview();
+  box.innerHTML = "";
+  await refreshState();
+});
+
+$("plan-btn").addEventListener("click", async () => {
+  showMsg("正在运行 terraform plan…", "info");
+  const r = await api("/api/plan", { method: "POST" });
+  const box = $("plan-result");
+  if (!r.ok) {
+    box.innerHTML = "<p><span class='badge bad'>执行失败</span> "
+      + esc((r.data && r.data.error) || r.status) + "</p><pre>"
+      + esc(fmtLogs(r.data && r.data.details)) + "</pre>";
+    showMsg("plan 执行失败。", "error");
+    return;
+  }
+  const d = r.data;
+  let badge, cls;
+  if (d.verdict === "no_changes") {
+    badge = "✅ 无变更（exit=0）：迁移后无重建"; cls = "good";
+  } else if (d.verdict === "changes") {
+    badge = "⚠️ 仍有变更（exit=2）" + (d.forces_replacement ? "，含 forces replacement" : "");
+    cls = "warn";
+  } else {
+    badge = "❌ plan 出错（exit=" + d.exit_code + "）"; cls = "bad";
+  }
+  box.innerHTML = "<p><span class='badge " + cls + "'>" + esc(badge) + "</span></p><pre>"
+    + esc(fmtLogs(d.logs)) + "</pre>";
+  showMsg("plan 完成。", "ok");
+});
+
+$("seed-dir").textContent = window.APP.seed_dir;
+$("plan-dir").textContent = window.APP.plan_dir;
+addMoveRow(); addMoveRow(); addMoveRow();
+refreshState();
+</script>
+</body>
+</html>

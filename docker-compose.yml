@@ -1,0 +1,21 @@
+# Terraform 状态地址迁移工具
+# 启动：docker compose up --build
+# 打开：http://localhost:8080
+services:
+  web:
+    build: .
+    image: tf-state-migrator:local
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      DATA_DIR: /data
+      SEED_CONFIG_DIR: /srv/sample/v1   # 页面上「生成样例 v1 初始状态」使用的配置
+      PLAN_CONFIG_DIR: /srv/sample/v2   # 页面上「运行 terraform plan」使用的重构后配置
+      TERRAFORM_BIN: /usr/local/bin/terraform
+    volumes:
+      - state-data:/data                # 当前状态持久化（重启不丢）
+    restart: unless-stopped
+
+volumes:
+  state-data:
